@@ -1,16 +1,16 @@
-// Sunetele, redate de modulul DY-SV8F prin UART.
+// Sunetele, redate pe un buzzer pasiv (KY-006). Merg singure pe un timer, nu blochează jocul.
 #pragma once
 #include <stdint.h>
 
-// Numărul melodiei = numele fișierului de pe modul (00001.mp3, 00002.mp3, ...). Vezi sunete/README.md.
-enum Track : uint16_t {
-  SND_WHISTLE = 1,   // fluierul arbitrului
-  SND_CROWD,         // galerie, la începutul meciului
-  SND_GOAL,          // „GOOOL!”
-  SND_SAVE,          // „ooh” la paradă
-  SND_MISS,          // ratare
-  SND_ANTHEM,        // fragment din imn, la final pentru câștigător
-  SND_FINAL,         // fluierul final, când nu e câștigător de sărbătorit
+enum Track : uint8_t {
+  SND_NONE = 0,
+  SND_WHISTLE,   // fluierul arbitrului
+  SND_CROWD,     // ritm de galerie, la începutul meciului
+  SND_GOAL,      // gol
+  SND_SAVE,      // „ooh” la paradă
+  SND_ANTHEM,    // Marșul toreadorului (Bizet), pentru câștigător sau record
+  SND_FINAL,     // trei fluiere, la final
+  SND_COUNT
 };
 
 void sunetInit();

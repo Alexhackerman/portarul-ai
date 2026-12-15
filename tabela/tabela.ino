@@ -1,10 +1,11 @@
 /*
- * PORTARUL AI – placa #2 (TABELA)
- * Meniul, regulile jocului, display-ul, sunetele și LED-urile.
+ * PORTARUL – placa #2 (TABELA)
+ * Meniul, regulile jocului, display-ul și sunetele.
  * Vorbește cu poarta prin ESP-NOW.
  *
- * Butoane: SUS / JOS = mută selecția, START = alege / continuă,
- *          START ținut apăsat 1.5 s = înapoi la meniu (anulează jocul).
+ * Touch: atingi modul de joc în meniu; în rest, o atingere = continuă,
+ *        ținut apăsat 1.5 s = înapoi la meniu.
+ * BOOT (rezervă): scurt = schimbă modul / continuă; lung = pornește / înapoi la meniu.
  */
 #include <WiFi.h>
 #include <esp_now.h>
@@ -14,27 +15,24 @@
 #include "joc.h"
 #include "ecrane.h"
 #include "sunet.h"
-#include "leduri.h"
+#include "touch.h"
 
-enum Screen : uint8_t { SC_MENU, SC_ARMING, SC_SHOOT, SC_RESULT, SC_FINAL, SC_STATS, SC_ERROR };
-enum Button : uint8_t { BTN_NONE, BTN_UP, BTN_DOWN, BTN_START, BTN_BACK };
+enum Screen : uint8_t { SC_MENU, SC_ARMING, SC_SHOOT, SC_RESULT, SC_FINAL, SC_ERROR };
+enum Button : uint8_t { BTN_NONE, BTN_NEXT, BTN_START, BTN_BACK };
 
 const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-const uint32_t WIN_COLOR[2] = {0x004D98, 0xA50044};   // albastru / grena
 
 Preferences prefs;
+Touch touch(PIN_T_CLK, PIN_T_CS, PIN_T_DIN, PIN_T_DO);
 QueueHandle_t rxQueue;
 Joc joc;
 
 Screen screen = SC_MENU;
 uint8_t menuSel = 0;
 uint8_t seq = 0;            // numărul penalty-ului curent, ca să potrivim răspunsurile porții
-bool newGame = false;
 uint8_t record = 0;         // cel mai bun scor în single player
 uint32_t tScreenMs = 0, tLastSendMs = 0, tLastHeartbeatMs = 0;
 bool linkShown = false;
-bool statsShown = false;
-bool retryArm = false;      // eroarea a apărut la armare: START reîncearcă același penalty
 
 // ---------------- Comunicație ----------------
 void onRecv(const esp_now_recv_info_t*, const uint8_t* data, int len) {
@@ -59,29 +57,37 @@ void sendSimple(MsgType type) {
 
 bool linkOk() { return tLastHeartbeatMs && millis() - tLastHeartbeatMs < LINK_TIMEOUT_MS; }
 
-// ---------------- Butoane ----------------
-// Întoarce un eveniment pe apăsare; START dă BTN_START la eliberare sau BTN_BACK dacă e ținut.
+// ---------------- Touch și BOOT ----------------
+// Dă evenimentul la ridicarea degetului sau, dacă e ținut apăsat, după LONG_PRESS_MS.
 Button readButtons() {
-  static bool prevUp = true, prevDown = true, prevStart = true, longFired = false;
-  static uint32_t tStartDown = 0, tLastEdge = 0;
-  bool up = digitalRead(PIN_BTN_UP), down = digitalRead(PIN_BTN_DOWN), start = digitalRead(PIN_BTN_START);
-  Button ev = BTN_NONE;
+  static bool prev = false, byTouch = false, longFired = false;
+  static uint32_t tDown = 0, tSeen = 0, tPoll = 0;
+  static int vertical = 0;
   uint32_t now = millis();
+  if (now - tPoll < 15) return BTN_NONE;
+  tPoll = now;
 
-  if (now - tLastEdge > 30) {   // debounce
-    if (prevUp && !up) ev = BTN_UP;
-    if (prevDown && !down) ev = BTN_DOWN;
-    if (prevStart && !start) { tStartDown = now; longFired = false; }
-    if (!prevStart && start && !longFired) ev = BTN_START;
-    if (up != prevUp || down != prevDown || start != prevStart) tLastEdge = now;
-    prevUp = up;
-    prevDown = down;
-    prevStart = start;
-  }
-  if (!start && !longFired && now - tStartDown > LONG_PRESS_MS) {
+  int x, y;
+  bool t = touch.read(x, y), boot = digitalRead(PIN_BOOT) == LOW;
+  if (t || boot) tSeen = now;
+  bool pressed = t || boot || (prev && now - tSeen < 60);   // ignorăm întreruperile scurte
+
+  Button ev = BTN_NONE;
+  if (pressed && !prev) { tDown = now; longFired = false; byTouch = t; }
+  if (t) vertical = TOUCH_USE_X_FOR_VERTICAL ? x : y;
+  bool menu = screen == SC_MENU;
+  if (pressed && !longFired && now - tDown > LONG_PRESS_MS) {
     longFired = true;
-    ev = BTN_BACK;
+    if (!menu) ev = BTN_BACK;
+    else if (!byTouch) ev = BTN_START;
   }
+  if (!pressed && prev && !(longFired && !(menu && byTouch)) && now - tDown > 60) {
+    if (menu && byTouch) {
+      menuSel = map(vertical, TOUCH_TOP, TOUCH_BOTTOM, 0, 240) < 126 ? 0 : 1;
+      ev = BTN_START;
+    } else ev = menu ? BTN_NEXT : BTN_START;
+  }
+  prev = pressed;
   return ev;
 }
 
@@ -90,7 +96,6 @@ void goMenu() {
   screen = SC_MENU;
   linkShown = linkOk();
   ecranMeniu(menuSel, linkShown);
-  ledMode(LED_IDLE);
 }
 
 void sendArm() {
@@ -98,7 +103,6 @@ void sendArm() {
   m.type = MSG_ARM;
   m.player = joc.shooter;
   m.seq = seq;
-  m.flags = newGame ? ARM_NEW_GAME : 0;
   send(m);
   tLastSendMs = millis();
 }
@@ -109,12 +113,10 @@ void armNext() {
   tScreenMs = millis();
   screen = SC_ARMING;
   ecranAsteapta(joc);
-  ledMode(LED_IDLE);
 }
 
 void startGame(Mode mode) {
   joc.start(mode, mode == MODE_SINGLE ? SINGLE_KICKS : VERSUS_KICKS);
-  newGame = true;
   sunetPlay(SND_CROWD);
   armNext();
 }
@@ -128,20 +130,16 @@ void finishGame() {
   }
   bool celebrate = joc.mode == MODE_VERSUS || newRecord || joc.goals[0] * 5 >= joc.regulation * 4;
   sunetPlay(celebrate ? SND_ANTHEM : SND_FINAL);
-  uint8_t winner = joc.winner >= 0 ? joc.winner : 0;
-  ledMode(LED_WIN, WIN_COLOR[winner]);
   ecranFinal(joc, newRecord, record);
   screen = SC_FINAL;
 }
 
 void handleResult(const Msg& r) {
   joc.record(r.outcome == OUT_GOAL);
-  static const Track SOUND[3] = {SND_GOAL, SND_SAVE, SND_MISS};
-  static const LedMode LED[3] = {LED_GOAL, LED_SAVE, LED_MISS};
+  static const Track SOUND[2] = {SND_GOAL, SND_SAVE};
   sunetPlay(SOUND[r.outcome]);
-  ledMode(LED[r.outcome]);
-  ecranAnimatie((Outcome)r.outcome, r.speedKmh, ledUpdate);
-  ecranAnaliza(joc, r);
+  ecranAnimatie((Outcome)r.outcome, r.speedKmh);
+  ecranScor(joc, r);
   screen = SC_RESULT;
   tScreenMs = millis();
 }
@@ -152,32 +150,25 @@ void handleMessage(const Msg& m) {
     return;
   }
   if (m.type == MSG_READY && screen == SC_ARMING && m.seq == seq) {
-    newGame = false;
     screen = SC_SHOOT;
     sunetPlay(SND_WHISTLE);
-    ledMode(LED_READY);
     ecranSuteaza(joc);
   } else if (m.type == MSG_RESULT && (screen == SC_SHOOT || screen == SC_ARMING) && m.seq == seq) {
     handleResult(m);   // mesajele repetate (poarta trimite de 3 ori) sunt ignorate: nu mai suntem în SHOOT
-  } else if (m.type == MSG_STATS && screen == SC_STATS && !statsShown) {
-    statsShown = true;
-    ecranStatistici(m.probs, m.shots, record);
   }
 }
 
 // ---------------- Setup și loop ----------------
 void setup() {
   Serial.begin(115200);
-  pinMode(PIN_BTN_UP, INPUT_PULLUP);
-  pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
-  pinMode(PIN_BTN_START, INPUT_PULLUP);
+  pinMode(PIN_BOOT, INPUT_PULLUP);
+  touch.begin();
 
   prefs.begin("tabela", false);
   record = prefs.getUChar("record", 0);
   seq = esp_random() & 0xFF;   // ca să nu se confunde cu un penalty de dinainte de restart
 
   ecranInit();
-  ledInit();
   sunetInit();
 
   rxQueue = xQueueCreate(8, sizeof(Msg));
@@ -195,7 +186,6 @@ void setup() {
 void loop() {
   Msg m;
   while (xQueueReceive(rxQueue, &m, 0) == pdTRUE) handleMessage(m);
-  ledUpdate();
 
   Button b = readButtons();
   uint32_t now = millis();
@@ -209,18 +199,9 @@ void loop() {
 
   switch (screen) {
     case SC_MENU:
-      if (b == BTN_UP) { menuSel = (menuSel + MENU_ITEMS - 1) % MENU_ITEMS; ecranMeniu(menuSel, linkOk()); }
-      else if (b == BTN_DOWN) { menuSel = (menuSel + 1) % MENU_ITEMS; ecranMeniu(menuSel, linkOk()); }
+      if (b == BTN_NEXT) { menuSel = (menuSel + 1) % MENU_ITEMS; ecranMeniu(menuSel, linkOk()); }
       else if (b == BTN_START) {
-        if (menuSel == 0) startGame(MODE_SINGLE);
-        else if (menuSel == 1) startGame(MODE_VERSUS);
-        else {
-          screen = SC_STATS;
-          statsShown = false;
-          tScreenMs = tLastSendMs = now;
-          ecranMesaj("STATISTICI AI", "SE INCARCA...", "");
-          sendSimple(MSG_STATS_REQ);
-        }
+        startGame(menuSel == 0 ? MODE_SINGLE : MODE_VERSUS);
       } else if (linkOk() != linkShown) {   // poarta a apărut sau a dispărut
         linkShown = linkOk();
         ecranMeniu(menuSel, linkShown);
@@ -230,8 +211,7 @@ void loop() {
     case SC_ARMING:
       if (now - tScreenMs > ARM_TIMEOUT_MS) {
         screen = SC_ERROR;
-        retryArm = true;
-        ecranMesaj("EROARE", "POARTA NU RASPUNDE", "verifica alimentarea portii. START = incearca iar");
+        ecranMesaj("EROARE", "POARTA NU RASPUNDE", "verifica alimentarea portii. atinge = incearca iar");
       } else if (now - tLastSendMs > ARM_RETRY_MS) {
         sendArm();
       }
@@ -243,7 +223,7 @@ void loop() {
       break;
 
     case SC_RESULT:
-      if (b == BTN_START || now - tScreenMs > ANALYSIS_MS) {
+      if (b == BTN_START) {
         if (joc.over) finishGame();
         else armNext();
       }
@@ -253,27 +233,12 @@ void loop() {
       if (b == BTN_START) goMenu();
       break;
 
-    case SC_STATS:
-      if (b == BTN_START) goMenu();
-      else if (!statsShown && now - tScreenMs > ARM_TIMEOUT_MS) {
-        screen = SC_ERROR;
-        retryArm = false;
-        ecranMesaj("EROARE", "POARTA NU RASPUNDE", "START = meniu");
-      } else if (!statsShown && now - tLastSendMs > ARM_RETRY_MS) {
-        tLastSendMs = now;
-        sendSimple(MSG_STATS_REQ);
-      }
-      break;
-
     case SC_ERROR:
-      if (b == BTN_START) {
-        if (!retryArm) goMenu();
-        else {   // reîncercăm același penalty
-          tScreenMs = now;
-          screen = SC_ARMING;
-          ecranAsteapta(joc);
-          sendArm();
-        }
+      if (b == BTN_START) {   // reîncercăm același penalty
+        tScreenMs = now;
+        screen = SC_ARMING;
+        ecranAsteapta(joc);
+        sendArm();
       }
       break;
   }

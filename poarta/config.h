@@ -4,10 +4,9 @@
 #include "protocol.h"
 
 // ---------------- Pini ----------------
-// Senzorii SW-420 din spatele porții, în ordinea zonelor din protocol.h:
-//   stânga-sus, centru-sus, dreapta-sus, stânga-jos, centru-jos, dreapta-jos
-const uint8_t PIN_ZONE[NUM_ZONES] = {32, 33, 25, 26, 27, 14};
-const uint8_t PIN_KEEPER_HIT = 13;   // SW-420 lipit pe portar
+// Senzorii SW-420 lipiți pe „plasă” (cartonul din spatele porții). O rafală de vibrații = GOL (vezi GOAL_MIN_PULSES).
+// Nu lăsați aici pini fără senzor legat: un pin în aer dă goluri false.
+const uint8_t PIN_GOAL[] = {32, 33};
 const uint8_t PIN_BALL       = 34;   // TCRT5000 sub punctul de penalty (34 e doar intrare, e ok)
 const uint8_t PIN_SERVO      = 18;
 const uint8_t PIN_LED        = 2;    // LED-ul albastru de pe placă: aprins = portar armat
@@ -15,8 +14,8 @@ const uint8_t PIN_LED        = 2;    // LED-ul albastru de pe placă: aprins = p
 // ---------------- Senzori ----------------
 // SW-420 dă HIGH când simte vibrație. Dacă ale voastre fac invers, puneți FALLING.
 const int SENSOR_HIT_EDGE = RISING;
-// TCRT5000 dă LOW când vede ceva aproape (mingea pe punct). Dacă al vostru face invers, puneți HIGH.
-const int BALL_PRESENT_LEVEL = LOW;
+// Modulul nostru („Tracker Sensor”) dă HIGH când vede mingea. Alte module TCRT5000 dau LOW.
+const int BALL_PRESENT_LEVEL = HIGH;
 
 // ---------------- Portarul ----------------
 // Unghiurile servo pentru fiecare plonjon. „Stânga/dreapta” = din perspectiva celui care șutează.
@@ -24,21 +23,32 @@ const int BALL_PRESENT_LEVEL = LOW;
 //                                     CENTRU  ST-SUS  ST-JOS  DR-SUS  DR-JOS
 const uint8_t DIVE_ANGLE[NUM_DIVES] = {90,     125,    160,    55,     20};
 
-// Ce zone acoperă fiecare plonjon (bitul z = zona z).
-const uint8_t DIVE_COVER[NUM_DIVES] = {
-  (1 << 1) | (1 << 4),  // centru: centru-sus + centru-jos
-  (1 << 0),             // stânga-sus
-  (1 << 3),             // stânga-jos
-  (1 << 2),             // dreapta-sus
-  (1 << 5),             // dreapta-jos
-};
+// Servo de rotație continuă (360°): se comandă cu timp, nu cu unghi.
+// Puneți false dacă montați un servo normal de 180° (atunci contează DIVE_ANGLE de mai sus).
+const bool KEEPER_CONTINUOUS = true;
+const int SERVO_STOP  = 90;    // comanda la care stă pe loc
+// Câte milisecunde se mișcă (+ = stânga, - = dreapta). Și dusul, și întorsul trebuie să fie
+// multipli de 20: servo-ul primește comenzi doar o dată la 20 ms, altfel nu revine la centru.
+// Se reglează cu teste/test_servo_360.
+//                               CENTRU  ST-SUS  ST-JOS  DR-SUS  DR-JOS
+const int DIVE_MS[NUM_DIVES] = {0,      80,     120,    -40,    -60};
+const int DIVE_SPEED[NUM_DIVES] = {0,   30,     30,     30,     40};
+// Întoarcerea la centru, separat pentru fiecare plonjon (spre dreapta merge de ~2 ori mai repede).
+// Nu ajunge la centru: creșteți viteza cu 2-4. Trece de centru: scădeți-o.
+const int RETURN_MS[NUM_DIVES]    = {0, -40,    -60,    80,     120};
+const int RETURN_SPEED[NUM_DIVES] = {0,  30,     40,    25,      30};
 
 // ---------------- Timpi ----------------
-const uint32_t BALL_STABLE_MS   = 500;   // cât timp trebuie să stea mingea pe punct ca să se armeze
-const uint32_t SHOT_WINDOW_MS   = 1200;  // după cât timp fără nicio lovitură e „ratat”
-const uint32_t SAVE_CONFIRM_MS  = 300;   // după ce mingea lovește portarul, mai așteptăm un gol din ricoșeu
-const uint32_t KEEPER_IGNORE_MS = 220;   // senzorul de pe portar vibrează singur cât timp se mișcă servo-ul
-const uint32_t ZONE_IGNORE_MS   = 0;     // creșteți dacă plonjonul zguduie cutia și dă goluri false
+const uint32_t BALL_STABLE_MS   = 1500;  // cât timp trebuie să stea mingea pe punct ca să se armeze
+const uint32_t BALL_GONE_MS     = 8;     // mingea trebuie să lipsească atât ca să fie șut, nu doar un tremurat
+const uint32_t SHOT_WINDOW_MS   = 1200;  // după cât timp fără nicio lovitură în plasă nu e gol
+// Câte vibrații în GOAL_BURST_MS înseamnă gol. Goluri false: creșteți. Goluri nevăzute: scădeți.
+// Pe Serial, după fiecare șut, apare „forta” = cel mai mare număr de vibrații simțit.
+const uint16_t GOAL_MIN_PULSES  = 5;
+const uint32_t GOAL_BURST_MS    = 100;
+// Imediat după șut vibrează degetul și plonjonul, deci atunci cerem o lovitură mult mai tare.
+const uint32_t GOAL_EARLY_MS     = 130;
+const uint16_t GOAL_EARLY_PULSES = 20;
 const uint32_t RESET_DELAY_MS   = 1500;  // după cât timp se ridică portarul
 const uint32_t HEARTBEAT_MS     = 1000;
 

@@ -5,7 +5,7 @@
 // să se aprindă doar când mingea e pe punct).
 
 const uint8_t PIN_BALL = 34;
-const int BALL_PRESENT_LEVEL = LOW;
+const int BALL_PRESENT_LEVEL = HIGH;
 
 int last = -1;
 uint32_t since;
@@ -23,5 +23,10 @@ void loop() {
     Serial.println(present ? "PE PUNCT" : "A PLECAT");
     last = present;
     since = millis();
+  }
+  static uint32_t tPrint = 0;
+  if (millis() - tPrint > 1000) {   // starea curentă, o dată pe secundă
+    tPrint = millis();
+    Serial.printf("acum: %s (pin %s)\n", present ? "PE PUNCT" : "liber", digitalRead(PIN_BALL) ? "HIGH" : "LOW");
   }
 }

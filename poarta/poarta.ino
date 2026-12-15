@@ -1,42 +1,36 @@
 /*
- * PORTARUL AI – placa #1 (POARTA)
- * Citește senzorii din poartă și de pe punctul de penalty, mișcă portarul
- * și rulează AI-ul care învață unde trage fiecare jucător.
+ * PORTARUL – placa #1 (POARTA)
+ * Când mingea pleacă de pe punct, portarul sare imediat într-un colț la întâmplare.
+ * Dacă vibrează plasa, e gol.
  *
  * Comenzi pe Serial Monitor (115200), ca să testați fără tabelă:
- *   a = armează un penalty      s = simulează șutul (mingea pleacă de pe punct)
- *   0..5 = gol în zona respectivă   k = mingea lovește portarul
- *   p = arată predicția AI-ului    n = joc nou (uită sesiunea)   r = șterge TOT ce a învățat
+ *   a = pregătește un penalty   s = simulează șutul   g = simulează golul
  */
 #include <WiFi.h>
 #include <esp_now.h>
-#include <Preferences.h>
-#include <ESP32Servo.h>
 #include "config.h"
-#include "ai.h"
+#include "keeper.h"
 
 enum State : uint8_t { ST_WAIT, ST_ARMED, ST_SHOT, ST_COOLDOWN };
-const char* ZONE_NAME[NUM_ZONES] = {"stanga-sus", "centru-sus", "dreapta-sus",
-                                    "stanga-jos", "centru-jos", "dreapta-jos"};
 const char* DIVE_NAME[NUM_DIVES] = {"centru", "stanga-sus", "stanga-jos",
                                     "dreapta-sus", "dreapta-jos"};
 const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-Servo keeper;
-Preferences prefs;
+Keeper keeper;
 QueueHandle_t rxQueue;
-PortarAI ai(DIVE_COVER);
 
 // Variabile folosite și în întreruperi
 volatile State state = ST_WAIT;
 volatile bool ballPlaced = false;
 volatile bool shotFlag = false;
-volatile bool keeperHit = false;
-volatile int8_t hitZone = -1;
-volatile uint32_t tShotUs = 0, tHitUs = 0, tKeeperUs = 0;
+volatile bool goalFlag = false;
+volatile uint32_t tShotUs = 0, tGoalUs = 0;
+volatile uint32_t tBurstUs = 0;                  // începutul rafalei curente de vibrații
+volatile uint16_t burst = 0, strongest = 0;      // vibrații în rafala curentă / în cea mai puternică
+volatile uint16_t hist[24];                      // vibrații la fiecare 50 ms după șut, pentru reglaj
+bool simulated = false;                          // șut din Serial: mingea nu pleacă de pe punct
 
 uint8_t curPlayer = 0, curSeq = 0, dive = DIVE_CENTER, serialSeq = 200;
-float probs[NUM_ZONES];
 Msg lastResult;
 bool haveResult = false;
 uint32_t tStateMs = 0, tBallMs = 0, tHeartbeatMs = 0;
@@ -45,24 +39,30 @@ uint32_t tStateMs = 0, tBallMs = 0, tHeartbeatMs = 0;
 void IRAM_ATTR onBallLeft() {
   if (state == ST_ARMED && ballPlaced && !shotFlag) {
     tShotUs = micros();
+    burst = 0;
+    strongest = 0;
     shotFlag = true;
   }
 }
 
-void IRAM_ATTR onZoneHit(void* arg) {
-  if (!shotFlag || hitZone >= 0) return;          // doar prima lovitură după șut contează
+void IRAM_ATTR onNetHit() {
+  if (!shotFlag) return;
   uint32_t now = micros();
-  if (now - tShotUs < ZONE_IGNORE_MS * 1000) return;
-  hitZone = (int8_t)(uintptr_t)arg;
-  tHitUs = now;
-}
-
-void IRAM_ATTR onKeeperHit() {
-  if (!shotFlag || keeperHit) return;
-  uint32_t now = micros();
-  if (now - tShotUs < KEEPER_IGNORE_MS * 1000) return;   // vibrația propriului plonjon
-  keeperHit = true;
-  tKeeperUs = now;
+  uint32_t slot = (now - tShotUs) / 50000;
+  if (slot < 24) hist[slot] = hist[slot] + 1;
+  bool early = now - tShotUs < GOAL_EARLY_MS * 1000;
+  bool burstWasEarly = tBurstUs - tShotUs < GOAL_EARLY_MS * 1000;
+  // Vibrațiile slabe de la început nu se adună cu cele de după.
+  if (burst == 0 || now - tBurstUs > GOAL_BURST_MS * 1000 || (!early && burstWasEarly)) {
+    tBurstUs = now;
+    burst = 0;
+  }
+  burst = burst + 1;
+  if (burst > strongest) strongest = burst;
+  if (!goalFlag && burst >= (early ? GOAL_EARLY_PULSES : GOAL_MIN_PULSES)) {
+    tGoalUs = tBurstUs;
+    goalFlag = true;
+  }
 }
 
 // ---------------- Comunicație ----------------
@@ -77,18 +77,6 @@ void onRecv(const esp_now_recv_info_t*, const uint8_t* data, int len) {
 void send(Msg& m) {
   m.pair = PAIR_ID;
   esp_now_send(BROADCAST, (uint8_t*)&m, sizeof(m));
-}
-
-float random01() { return esp_random() / 4294967296.0f; }
-
-void saveGlobal() {
-  prefs.putBytes("global", ai.global, sizeof(ai.global));
-  prefs.putUInt("shots", ai.globalShots);
-}
-
-void printProbs(const float p[NUM_ZONES]) {
-  Serial.printf("  AI: SS %2.0f%%  CS %2.0f%%  DS %2.0f%%  |  SJ %2.0f%%  CJ %2.0f%%  DJ %2.0f%%\n",
-                p[0] * 100, p[1] * 100, p[2] * 100, p[3] * 100, p[4] * 100, p[5] * 100);
 }
 
 // ---------------- Logica penalty-ului ----------------
@@ -109,18 +97,17 @@ void handleArm(const Msg& in) {
   }
   if (state != ST_WAIT) return;   // portarul încă se ridică; tabela mai încearcă
 
-  if (in.flags & ARM_NEW_GAME) ai.resetSession();
   curPlayer = in.player & 1;
   curSeq = in.seq;
-  ai.predict(curPlayer, probs);
-  dive = ai.chooseDive(probs, random01(), random01());
+  dive = random(NUM_DIVES);   // ales dinainte, ca să sară instant când pleacă mingea
 
-  hitZone = -1;
-  keeperHit = false;
+  for (uint8_t i = 0; i < 24; i++) hist[i] = 0;
+  goalFlag = false;
   shotFlag = false;
+  simulated = false;
   ballPlaced = false;
   tBallMs = 0;
-  keeper.write(DIVE_ANGLE[DIVE_CENTER]);
+  keeper.center();
   state = ST_ARMED;
   digitalWrite(PIN_LED, HIGH);
 
@@ -131,27 +118,19 @@ void handleArm(const Msg& in) {
   send(r);
 
   Serial.printf("Penalty #%u, jucatorul %u. Portarul va sari: %s\n", curSeq, curPlayer + 1, DIVE_NAME[dive]);
-  printProbs(probs);
 }
 
 void finish(Outcome outcome) {
   float speed = 0;
-  uint32_t tEnd = outcome == OUT_GOAL ? tHitUs : outcome == OUT_SAVE ? tKeeperUs : 0;
-  if (tEnd > tShotUs) speed = SHOT_DISTANCE_M / ((tEnd - tShotUs) / 1e6f) * 3.6f;
-
-  int8_t zone = ai.learn(curPlayer, outcome, hitZone, dive, probs);
-  saveGlobal();
+  if (outcome == OUT_GOAL) speed = SHOT_DISTANCE_M / ((tGoalUs - tShotUs) / 1e6f) * 3.6f;
 
   Msg r = {};
   r.type = MSG_RESULT;
   r.player = curPlayer;
   r.seq = curSeq;
   r.outcome = outcome;
-  r.zone = zone;
   r.dive = dive;
-  memcpy(r.probs, probs, sizeof(probs));
   r.speedKmh = speed;
-  r.shots = ai.globalShots;
   lastResult = r;
   haveResult = true;
   for (int i = 0; i < 3; i++) {   // ESP-NOW broadcast nu confirmă primirea, așa că trimitem de 3 ori
@@ -159,23 +138,26 @@ void finish(Outcome outcome) {
     delay(15);
   }
 
-  const char* txt[] = {"GOL", "PARAT", "RATAT"};
-  Serial.printf("%s! zona: %s, plonjon: %s, viteza: %.1f km/h\n", txt[outcome],
-                zone >= 0 ? ZONE_NAME[zone] : "-", DIVE_NAME[dive], speed);
+  Serial.printf("%s! plonjon: %s, viteza: %.1f km/h, forta: %u\n", outcome == OUT_GOAL ? "GOL" : "PARAT",
+                DIVE_NAME[dive], speed, strongest);
 
   state = ST_COOLDOWN;
   tStateMs = millis();
   digitalWrite(PIN_LED, LOW);
 }
 
-void sendStats() {
-  Msg r = {};
-  r.type = MSG_STATS;
-  float sum = 0;
-  for (int z = 0; z < NUM_ZONES; z++) sum += ai.global[z];
-  for (int z = 0; z < NUM_ZONES; z++) r.probs[z] = sum > 0 ? ai.global[z] / sum : 1.0f / NUM_ZONES;
-  r.shots = ai.globalShots;
-  send(r);
+bool ballOnSpot() { return !simulated && digitalRead(PIN_BALL) == BALL_PRESENT_LEVEL; }
+
+// Mingea n-a plecat de fapt: portarul revine și așteptăm același penalty.
+void falseStart() {
+  keeper.center();
+  state = ST_ARMED;
+  ballPlaced = false;
+  tBallMs = 0;
+  goalFlag = false;
+  shotFlag = false;
+  for (uint8_t i = 0; i < 24; i++) hist[i] = 0;
+  Serial.println("Start fals: mingea e tot pe punct.");
 }
 
 void handleSerial() {
@@ -188,26 +170,11 @@ void handleSerial() {
     handleArm(m);
   } else if (c == 's' && state == ST_ARMED) {
     ballPlaced = true;
+    simulated = true;
     onBallLeft();
-  } else if (c >= '0' && c <= '5' && shotFlag && hitZone < 0) {
-    tHitUs = micros();
-    hitZone = c - '0';
-  } else if (c == 'k' && shotFlag && !keeperHit) {
-    tKeeperUs = micros();
-    keeperHit = true;
-  } else if (c == 'p') {
-    float p[NUM_ZONES];
-    ai.predict(curPlayer, p);
-    Serial.printf("Predictie pentru jucatorul %u (%lu suturi in memoria globala):\n",
-                  curPlayer + 1, (unsigned long)ai.globalShots);
-    printProbs(p);
-  } else if (c == 'n') {
-    ai.resetSession();
-    Serial.println("Joc nou: sesiunea a fost stearsa.");
-  } else if (c == 'r') {
-    ai.resetAll();
-    saveGlobal();
-    Serial.println("Tot ce a invatat AI-ul a fost sters.");
+  } else if (c == 'g' && shotFlag && !goalFlag) {
+    tGoalUs = micros();
+    goalFlag = true;
   }
 }
 
@@ -216,24 +183,14 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT);
 
-  for (uint8_t z = 0; z < NUM_ZONES; z++) {
-    pinMode(PIN_ZONE[z], INPUT);
-    attachInterruptArg(digitalPinToInterrupt(PIN_ZONE[z]), onZoneHit, (void*)(uintptr_t)z, SENSOR_HIT_EDGE);
+  for (uint8_t pin : PIN_GOAL) {
+    pinMode(pin, INPUT);
+    attachInterrupt(digitalPinToInterrupt(pin), onNetHit, SENSOR_HIT_EDGE);
   }
-  pinMode(PIN_KEEPER_HIT, INPUT);
-  attachInterrupt(digitalPinToInterrupt(PIN_KEEPER_HIT), onKeeperHit, SENSOR_HIT_EDGE);
   pinMode(PIN_BALL, INPUT);
   attachInterrupt(digitalPinToInterrupt(PIN_BALL), onBallLeft, BALL_PRESENT_LEVEL == LOW ? RISING : FALLING);
 
-  keeper.setPeriodHertz(50);
-  keeper.attach(PIN_SERVO, 500, 2400);
-  keeper.write(DIVE_ANGLE[DIVE_CENTER]);
-
-  prefs.begin("portar", false);
-  if (prefs.getBytesLength("global") == sizeof(ai.global)) {
-    prefs.getBytes("global", ai.global, sizeof(ai.global));
-    ai.globalShots = prefs.getUInt("shots", 0);
-  }
+  keeper.begin();
 
   rxQueue = xQueueCreate(8, sizeof(Msg));
   WiFi.mode(WIFI_STA);
@@ -243,8 +200,7 @@ void setup() {
   memcpy(peer.peer_addr, BROADCAST, 6);
   esp_now_add_peer(&peer);
 
-  Serial.printf("Poarta pornita. AI-ul a vazut pana acum %lu suturi.\n", (unsigned long)ai.globalShots);
-  Serial.println("Comenzi: a s 0..5 k p n r");
+  Serial.println("Poarta pornita. Comenzi: a s g");
 }
 
 void loop() {
@@ -255,7 +211,7 @@ void loop() {
       state = ST_WAIT;
       digitalWrite(PIN_LED, LOW);
       Serial.println("Penalty anulat.");
-    } else if (m.type == MSG_STATS_REQ) sendStats();
+    }
   }
   handleSerial();
 
@@ -280,22 +236,33 @@ void loop() {
           tBallMs = 0;
         }
       }
-      if (shotFlag) {
-        keeper.write(DIVE_ANGLE[dive]);   // plonjonul, imediat ce a plecat mingea
+      if (shotFlag && micros() - tShotUs >= BALL_GONE_MS * 1000) {
+        if (ballOnSpot()) {    // doar a tremurat
+          shotFlag = false;
+          break;
+        }
+        keeper.dive(dive);   // plonjonul, imediat ce a plecat mingea
         tStateMs = millis();
         state = ST_SHOT;
       }
       break;
 
     case ST_SHOT:
-      if (hitZone >= 0) finish(OUT_GOAL);
-      else if (keeperHit && micros() - tKeeperUs > SAVE_CONFIRM_MS * 1000) finish(OUT_SAVE);
-      else if (millis() - tStateMs > SHOT_WINDOW_MS) finish(keeperHit ? OUT_SAVE : OUT_MISS);
+      if (millis() - tStateMs < 200) break;   // lăsăm plonjonul să se termine
+      if (goalFlag && micros() - tGoalUs < GOAL_BURST_MS * 1000) break;
+      if (goalFlag || millis() - tStateMs > SHOT_WINDOW_MS) {
+        if (ballOnSpot()) falseStart();
+        else finish(goalFlag ? OUT_GOAL : OUT_SAVE);
+      }
       break;
 
     case ST_COOLDOWN:
       if (millis() - tStateMs > RESET_DELAY_MS) {
-        keeper.write(DIVE_ANGLE[DIVE_CENTER]);
+        shotFlag = false;
+        Serial.print("vibratii la 50 ms:");
+        for (uint8_t i = 0; i < 24; i++) Serial.printf(" %u", hist[i]);
+        Serial.println();
+        keeper.center();
         state = ST_WAIT;
       }
       break;
